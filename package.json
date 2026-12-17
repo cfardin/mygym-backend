@@ -4,7 +4,9 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "serve": "index.js",
+    "dev": "nodemon index.js"
   },
   "keywords": [],
   "author": "",
@@ -15,5 +17,8 @@
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
     "mongodb": "^7.10.1"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.14"
   }
 }
