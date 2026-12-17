@@ -2,8 +2,8 @@ const express = require('express')
 const cors = require('cors')
 const cookieParser = require('cookie-parser')
 const jwt = require('jsonwebtoken')
+const crypto = require('crypto')
 require('dotenv').config()
-const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY)
 const { MongoClient, ServerApiVersion, ObjectId } = require('mongodb')
 
 const app = express()
@@ -36,13 +36,35 @@ const notificationsCollection = db.collection('notifications')
 const oid = (id) => (ObjectId.isValid(id) ? new ObjectId(id) : null)
 
 // ---------- middlewares ----------
-
+const verifyToken = (req, res, next) => {
+    const token = req.cookies?.token
+    if (!token) return res.status(401).send({ message: 'Unauthorized' })
+    jwt.verify(token, process.env.JWT_SECRET, (err, decoded) => {
+        if (err) return res.status(401).send({ message: 'Unauthorized' })
+        req.decoded = decoded
+        next()
+    })
+}
 
 // loads fresh user from DB, checks role
-
+const verifyRole = (...roles) => async (req, res, next) => {
+    const user = await usersCollection.findOne({ email: req.decoded.email })
+    if (!user) return res.status(401).send({ message: 'User not found' })
+    user.role = user.role || 'user'
+    if (roles.length && !roles.includes(user.role)) {
+        return res.status(403).send({ message: 'Forbidden' })
+    }
+    req.user = user
+    next()
+}
 
 // soft block: blocked users cannot change state
-
+const notBlocked = (req, res, next) => {
+    if (req.user?.status === 'blocked') {
+        return res.status(403).send({ message: 'Action restricted by Admin' })
+    }
+    next()
+}
 
 const anyUser = verifyRole()
 const adminOnly = verifyRole('admin')
@@ -50,7 +72,18 @@ const trainerOnly = verifyRole('trainer')
 const trainerOrAdmin = verifyRole('trainer', 'admin')
 
 // ---------- auth ----------
-
+app.post('/api/jwt', async (req, res) => {
+    const { email } = req.body
+    const user = await usersCollection.findOne({ email })
+    if (!user) return res.status(404).send({ message: 'User not found' })
+    const token = jwt.sign({ email }, process.env.JWT_SECRET, { expiresIn: '7d' })
+    res.cookie('token', token, {
+        httpOnly: true,
+        secure: isProd,
+        sameSite: isProd ? 'none' : 'lax',
+        maxAge: 7 * 24 * 60 * 60 * 1000,
+    }).send({ success: true })
+})
 
 app.post('/api/logout', (req, res) => {
     res.clearCookie('token', {
@@ -61,11 +94,16 @@ app.post('/api/logout', (req, res) => {
 })
 
 // ---------- users ----------
-// current user (role, status)
+app.get('/api/users/me', verifyToken, anyUser, (req, res) => {
+    res.send(req.user)
+})
 
-
-// all users (admin)
-
+app.get('/api/users', verifyToken, adminOnly, async (req, res) => {
+    const query = {}
+    if (req.query.role) query.role = req.query.role
+    const users = await usersCollection.find(query).toArray()
+    res.send(users)
+})
 
 // block / unblock
 app.patch('/api/users/status/:id', verifyToken, adminOnly, async (req, res) => {
@@ -87,31 +125,95 @@ app.patch('/api/users/make-admin/:id', verifyToken, adminOnly, async (req, res) 
 })
 
 // ---------- trainer applications ----------
-// apply
+app.post('/api/trainer-applications', verifyToken, anyUser, notBlocked, async (req, res) => {
+    if (req.user.role !== 'user') return res.status(400).send({ message: 'Only users can apply' })
+    const existing = await applicationsCollection.findOne({ email: req.user.email, status: 'pending' })
+    if (existing) return res.status(409).send({ message: 'Application already pending' })
 
+    const { experience, specialty } = req.body
+    const result = await applicationsCollection.insertOne({
+        email: req.user.email,
+        name: req.user.name,
+        image: req.user.image,
+        experience,
+        specialty,
+        status: 'pending',
+        feedback: '',
+        createdAt: new Date(),
+    })
+    res.send(result)
+})
 
 // my latest application
-
+app.get('/api/trainer-applications/me', verifyToken, anyUser, async (req, res) => {
+    const list = await applicationsCollection
+        .find({ email: req.user.email })
+        .sort({ createdAt: -1 })
+        .limit(1)
+        .toArray()
+    res.send(list[0] || null)
+})
 
 // pending applications (admin)
-
+app.get('/api/trainer-applications', verifyToken, adminOnly, async (req, res) => {
+    const result = await applicationsCollection.find({ status: 'pending' }).sort({ createdAt: -1 }).toArray()
+    res.send(result)
+})
 
 // approve
+app.patch('/api/trainer-applications/approve/:id', verifyToken, adminOnly, async (req, res) => {
+    const application = await applicationsCollection.findOne({ _id: oid(req.params.id) })
+    if (!application) return res.status(404).send({ message: 'Not found' })
+    const feedback = req.body.feedback || ''
 
+    await applicationsCollection.updateOne(
+        { _id: application._id },
+        { $set: { status: 'approved', feedback } }
+    )
+    await usersCollection.updateOne({ email: application.email }, { $set: { role: 'trainer' } })
+    await notificationsCollection.insertOne({
+        email: application.email,
+        message: 'Congratulations! Your trainer application has been approved.',
+        read: false,
+        createdAt: new Date(),
+    })
+    res.send({ success: true })
+})
 
 // reject
-
+app.patch('/api/trainer-applications/reject/:id', verifyToken, adminOnly, async (req, res) => {
+    const result = await applicationsCollection.updateOne(
+        { _id: oid(req.params.id) },
+        { $set: { status: 'rejected', feedback: req.body.feedback || '' } }
+    )
+    res.send(result)
+})
 
 // all trainers (admin)
-
+app.get('/api/trainers', verifyToken, adminOnly, async (req, res) => {
+    const result = await usersCollection.find({ role: 'trainer' }).toArray()
+    res.send(result)
+})
 
 // demote trainer
-
+app.patch('/api/trainers/demote/:id', verifyToken, adminOnly, async (req, res) => {
+    const result = await usersCollection.updateOne(
+        { _id: oid(req.params.id) },
+        { $set: { role: 'user' } }
+    )
+    res.send(result)
+})
 
 // ---------- notifications ----------
+app.get('/api/notifications', verifyToken, anyUser, async (req, res) => {
+    const result = await notificationsCollection.find({ email: req.user.email }).sort({ createdAt: -1 }).toArray()
+    res.send(result)
+})
 
-
-
+app.patch('/api/notifications/read', verifyToken, anyUser, async (req, res) => {
+    const result = await notificationsCollection.updateMany({ email: req.user.email }, { $set: { read: true } })
+    res.send(result)
+})
 
 // ---------- classes ----------
 // public: approved classes, search ($regex), filter ($in), pagination
@@ -264,41 +366,23 @@ app.delete('/api/favorites/class/:classId', verifyToken, anyUser, async (req, re
     res.send(result)
 })
 
-// ---------- bookings & payment ----------
+// ---------- bookings & payment (no Stripe) ----------
 // has user booked this class?
 app.get('/api/bookings/check/:classId', verifyToken, anyUser, async (req, res) => {
     const exists = await bookingsCollection.findOne({ userEmail: req.user.email, classId: req.params.classId })
     res.send({ booked: !!exists })
 })
 
-// stripe payment intent
-app.post('/api/create-payment-intent', verifyToken, anyUser, notBlocked, async (req, res) => {
+// book class: payment page submits here, transaction saved
+app.post('/api/bookings', verifyToken, anyUser, notBlocked, async (req, res) => {
     const { classId } = req.body
     const cls = await classesCollection.findOne({ _id: oid(classId) })
     if (!cls) return res.status(404).send({ message: 'Class not found' })
-    const booked = await bookingsCollection.findOne({ userEmail: req.user.email, classId })
-    if (booked) return res.status(409).send({ message: 'You have already booked this class' })
-
-    const paymentIntent = await stripe.paymentIntents.create({
-        amount: Math.round(cls.price * 100),
-        currency: 'usd',
-        payment_method_types: ['card'],
-        metadata: { classId, email: req.user.email },
-    })
-    res.send({ clientSecret: paymentIntent.client_secret })
-})
-
-// save booking after successful payment
-app.post('/api/bookings', verifyToken, anyUser, notBlocked, async (req, res) => {
-    const { classId, transactionId } = req.body
-    const cls = await classesCollection.findOne({ _id: oid(classId) })
-    if (!cls) return res.status(404).send({ message: 'Class not found' })
 
     const booked = await bookingsCollection.findOne({ userEmail: req.user.email, classId })
     if (booked) return res.status(409).send({ message: 'You have already booked this class' })
 
-    const intent = await stripe.paymentIntents.retrieve(transactionId)
-    if (intent.status !== 'succeeded') return res.status(400).send({ message: 'Payment not completed' })
+    const transactionId = 'TXN-' + crypto.randomBytes(6).toString('hex').toUpperCase()
 
     const booking = await bookingsCollection.insertOne({
         classId,
@@ -321,7 +405,7 @@ app.post('/api/bookings', verifyToken, anyUser, notBlocked, async (req, res) => 
         date: new Date(),
     })
     await classesCollection.updateOne({ _id: cls._id }, { $inc: { bookingCount: 1 } })
-    res.send(booking)
+    res.send({ ...booking, transactionId })
 })
 
 // my booked classes
@@ -337,7 +421,7 @@ app.get('/api/transactions', verifyToken, adminOnly, async (req, res) => {
 })
 
 // ---------- forum posts ----------
-// public: paginated list (short preview)
+// public: paginated list
 app.get('/api/posts', async (req, res) => {
     const { page = 1, limit = 6 } = req.query
     const p = Math.max(parseInt(page), 1)
@@ -358,7 +442,7 @@ app.get('/api/posts/latest', async (req, res) => {
     res.send(result)
 })
 
-// my posts (trainer)
+// my posts (trainer/admin)
 app.get('/api/my/posts', verifyToken, trainerOrAdmin, async (req, res) => {
     const result = await postsCollection.find({ authorEmail: req.user.email }).sort({ createdAt: -1 }).toArray()
     res.send(result)
